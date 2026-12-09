@@ -278,3 +278,45 @@ async def proxy_streamlit(request: Request, path: str = ""):
             "<h3>CA Practice Portal is warming up...</h3><p>Refreshing in 5 seconds.</p><script>setTimeout(()=>location.reload(), 5000);</script>",
             status_code=503
         )
+
+# --- WEBSOCKET PROXY FOR STREAMLIT ---
+import asyncio
+import websockets
+from fastapi import WebSocket, WebSocketDisconnect
+
+@app.websocket("/portal/{path:path}")
+async def proxy_streamlit_ws(websocket: WebSocket, path: str = ""):
+    await websocket.accept()
+    target_ws_url = f"ws://127.0.0.1:8501/portal/{path}"
+    if websocket.url.query:
+        target_ws_url += f"?{websocket.url.query}"
+
+    try:
+        async with websockets.connect(target_ws_url) as ws_server:
+            async def forward_to_streamlit():
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if "text" in msg:
+                            await ws_server.send(msg["text"])
+                        elif "bytes" in msg:
+                            await ws_server.send(msg["bytes"])
+                except WebSocketDisconnect:
+                    pass
+
+            async def forward_to_client():
+                try:
+                    async for msg in ws_server:
+                        if isinstance(msg, str):
+                            await websocket.send_text(msg)
+                        else:
+                            await websocket.send_bytes(msg)
+                except Exception:
+                    pass
+
+            await asyncio.gather(forward_to_streamlit(), forward_to_client())
+    except Exception:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
