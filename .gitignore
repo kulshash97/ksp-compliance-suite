@@ -21,3 +21,6 @@ Thumbs.db
 !backend/app/core/tax_rules.json
 
 .env
+
+make_test_call.py
+*.db
