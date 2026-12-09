@@ -236,31 +236,45 @@ async def download_memo_pdf(client_name: str = "Client", income: float = 1500000
         # Fallback to HTML-printable view if weasyprint library has dependencies
         return HTMLResponse(content=html_content)
 
+
 # --- REVERSE PROXY MOUNT FOR STREAMLIT ---
 import httpx
-from fastapi.responses import StreamingResponse
+from fastapi import Response
 
 STREAMLIT_INTERNAL_URL = "http://127.0.0.1:8501"
 
-@app.api_route("/portal/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+@app.api_route("/portal", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+@app.api_route("/portal/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 async def proxy_streamlit(request: Request, path: str = ""):
-    target_url = f"{STREAMLIT_INTERNAL_URL}/{path}"
-    headers = dict(request.headers)
-    headers.pop("host", None)
+    target_url = f"{STREAMLIT_INTERNAL_URL}/portal/{path}".rstrip("/")
+    if request.url.path.endswith("/") and not target_url.endswith("/"):
+        target_url += "/"
 
-    async with httpx.AsyncClient(base_url=STREAMLIT_INTERNAL_URL, timeout=60.0) as client:
-        body = await request.body()
-        req = client.build_request(
-            method=request.method,
-            url=target_url,
-            headers=headers,
-            params=request.query_params,
-            content=body
-        )
-        res = await client.send(req, stream=True)
-        return StreamingResponse(
-            res.aiter_raw(),
-            status_code=res.status_code,
-            headers=dict(res.headers),
-            background=None
+    headers = {
+        k: v for k, v in request.headers.items()
+        if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            body = await request.body()
+            res = await client.request(
+                method=request.method,
+                url=target_url,
+                headers=headers,
+                params=request.query_params,
+                content=body,
+                follow_redirects=False
+            )
+            excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+            resp_headers = {k: v for k, v in res.headers.items() if k.lower() not in excluded}
+            return Response(
+                content=res.content,
+                status_code=res.status_code,
+                headers=resp_headers
+            )
+    except httpx.ConnectError:
+        return HTMLResponse(
+            "<h3>CA Practice Portal is warming up...</h3><p>Refreshing in 5 seconds.</p><script>setTimeout(()=>location.reload(), 5000);</script>",
+            status_code=503
         )
