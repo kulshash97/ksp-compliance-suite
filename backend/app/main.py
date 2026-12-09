@@ -237,23 +237,26 @@ async def download_memo_pdf(client_name: str = "Client", income: float = 1500000
         return HTMLResponse(content=html_content)
 
 
-# --- REVERSE PROXY MOUNT FOR STREAMLIT ---
-import httpx
-from fastapi import Response
 
-STREAMLIT_INTERNAL_URL = "http://127.0.0.1:8501"
+# --- REVERSE PROXY MOUNT FOR STREAMLIT ---
+import asyncio
+import httpx
+import websockets
+from fastapi import Response, WebSocket, WebSocketDisconnect
+
+STREAMLIT_HTTP = "http://127.0.0.1:8501"
+STREAMLIT_WS = "ws://127.0.0.1:8501"
 
 @app.api_route("/portal", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 @app.api_route("/portal/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
-async def proxy_streamlit(request: Request, path: str = ""):
-    target_url = f"{STREAMLIT_INTERNAL_URL}/portal/{path}".rstrip("/")
-    if request.url.path.endswith("/") and not target_url.endswith("/"):
-        target_url += "/"
-
+async def proxy_streamlit_http(request: Request, path: str = ""):
+    target_url = f"{STREAMLIT_HTTP}/portal/{path}" if path else f"{STREAMLIT_HTTP}/portal/"
     headers = {
         k: v for k, v in request.headers.items()
-        if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
+        if k.lower() not in ("host", "origin", "content-length", "transfer-encoding", "connection")
     }
+    headers["host"] = "127.0.0.1:8501"
+    headers["origin"] = STREAMLIT_HTTP
 
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -268,53 +271,51 @@ async def proxy_streamlit(request: Request, path: str = ""):
             )
             excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
             resp_headers = {k: v for k, v in res.headers.items() if k.lower() not in excluded}
-            return Response(
-                content=res.content,
-                status_code=res.status_code,
-                headers=resp_headers
-            )
+            return Response(content=res.content, status_code=res.status_code, headers=resp_headers)
     except httpx.ConnectError:
         return HTMLResponse(
-            "<h3>CA Practice Portal is warming up...</h3><p>Refreshing in 5 seconds.</p><script>setTimeout(()=>location.reload(), 5000);</script>",
+            "<h3>CA Practice Portal is starting...</h3><script>setTimeout(()=>location.reload(), 4000);</script>",
             status_code=503
         )
 
-# --- WEBSOCKET PROXY FOR STREAMLIT ---
-import asyncio
-import websockets
-from fastapi import WebSocket, WebSocketDisconnect
-
 @app.websocket("/portal/{path:path}")
 async def proxy_streamlit_ws(websocket: WebSocket, path: str = ""):
-    await websocket.accept()
-    target_ws_url = f"ws://127.0.0.1:8501/portal/{path}"
+    subprotocols = websocket.headers.get("sec-websocket-protocol")
+    proto_list = [p.strip() for p in subprotocols.split(",")] if subprotocols else None
+    await websocket.accept(subprotocol=proto_list[0] if proto_list else None)
+
+    target_ws = f"{STREAMLIT_WS}/portal/{path}"
     if websocket.url.query:
-        target_ws_url += f"?{websocket.url.query}"
+        target_ws += f"?{websocket.url.query}"
 
     try:
-        async with websockets.connect(target_ws_url) as ws_server:
-            async def forward_to_streamlit():
+        async with websockets.connect(
+            target_ws,
+            origin=STREAMLIT_HTTP,
+            subprotocols=proto_list
+        ) as ws_server:
+            async def client_to_server():
                 try:
                     while True:
-                        msg = await websocket.receive()
-                        if "text" in msg:
-                            await ws_server.send(msg["text"])
-                        elif "bytes" in msg:
-                            await ws_server.send(msg["bytes"])
+                        data = await websocket.receive()
+                        if "text" in data and data["text"] is not None:
+                            await ws_server.send(data["text"])
+                        elif "bytes" in data and data["bytes"] is not None:
+                            await ws_server.send(data["bytes"])
                 except WebSocketDisconnect:
                     pass
 
-            async def forward_to_client():
+            async def server_to_client():
                 try:
-                    async for msg in ws_server:
-                        if isinstance(msg, str):
-                            await websocket.send_text(msg)
+                    async for message in ws_server:
+                        if isinstance(message, str):
+                            await websocket.send_text(message)
                         else:
-                            await websocket.send_bytes(msg)
+                            await websocket.send_bytes(message)
                 except Exception:
                     pass
 
-            await asyncio.gather(forward_to_streamlit(), forward_to_client())
+            await asyncio.gather(client_to_server(), server_to_client())
     except Exception:
         try:
             await websocket.close()
